@@ -260,6 +260,65 @@ class BinaryProtocol(CanProtocol):
         return out
 
 
+class C3CANProtocol(CanProtocol):
+    """C3CAN 分析台文本协议（ESP32-C3 + MCP2515）。
+
+    串口 -> 上位机（流式，每行一条）：
+        @CAN,<seq>,<dir>,<ts_us>,<bus>,<flags>,<id_hex>,<dlc>,<data_hex>
+        例：@CAN,0,1,2243115,A,4,399,8,0510000000A0000C
+        flags: bit2=本机发送  bit1=RTR  bit0=扩展帧
+    上位机 -> 串口（命令）：
+        !TX,<bus>,<id_hex>,<dlc>,<data_hex>
+        !PING / !STREAM,on|off / !BUS,<bus>,on|off
+    """
+    name = "c3can"
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+
+    def encode(self, frame: CanFrame) -> bytes:
+        bus = "A"
+        payload = frame.data_hex("").upper()
+        return f"!TX,{bus},{frame.can_id:03X},{min(frame.dlc, 8)},{payload}\n".encode()
+
+    def decode(self, buf: bytearray) -> List[CanFrame]:
+        out: List[CanFrame] = []
+        while True:
+            idx = buf.find(b"\n")
+            if idx < 0:
+                if len(buf) > 8192:
+                    del buf[:-512]
+                break
+            line = bytes(buf[:idx]).decode("ascii", "ignore").strip()
+            del buf[:idx + 1]
+            frame = self._parse(line)
+            if frame is not None:
+                out.append(frame)
+        return out
+
+    @staticmethod
+    def _parse(line: str) -> Optional[CanFrame]:
+        if not line.upper().startswith("@CAN,"):
+            return None
+        parts = line.split(",")
+        if len(parts) < 9:
+            return None
+        try:
+            ts_us = int(parts[3])
+            flags = int(parts[5])
+            can_id = int(parts[6], 16)
+            dlc = int(parts[7])
+            data = bytes.fromhex(parts[8]) if len(parts) > 8 and parts[8] else b""
+        except (ValueError, IndexError):
+            return None
+        # flags bit2 表示「分析台本机发出的帧」，在总线上它仍是可见报文，
+        # 因此统一按 RX 显示，只在备注里标出自环来源。
+        frame = CanFrame(ts_us / 1e6 if ts_us > 1e12 else time.time(),
+                         can_id, data[:dlc], bool(flags & 1), bool(flags & 2), dlc)
+        frame.raw_error = "self-tx" if flags & 4 else ""
+        return frame
+
+
 class RawProtocol(CanProtocol):
     """原始透传：按空闲时间切块，主要给未知适配器抓字节。"""
     name = "raw"
@@ -280,6 +339,7 @@ PROTOCOLS: Dict[str, type[CanProtocol]] = {
     "ecan_protol": ECANProtolProtocol,
     "ecan_trans": ECANTransProtocol,
     "binary": BinaryProtocol,
+    "c3can": C3CANProtocol,
     "raw": RawProtocol,
 }
 
@@ -288,6 +348,7 @@ PROTOCOL_LABELS = {
     "ecan_protol": "ECAN-S01 协议模式（13 字节帧）",
     "ecan_trans": "ECAN-S01 透明模式（仅数据域）",
     "binary": "自定义二进制 AA/AB 帧",
+    "c3can": "C3CAN 分析台文本协议（@CAN / !TX）",
     "raw": "原始字节透传",
 }
 

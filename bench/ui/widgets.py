@@ -548,14 +548,14 @@ class ByteEditor(QWidget):
         super().__init__(parent)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(4)
+        lay.setSpacing(3)
         from PySide6.QtWidgets import QLineEdit
         self.cells: List["QLineEdit"] = []
         for i in range(length):
             ed = QLineEdit("00")
             ed.setObjectName("Mono")
             ed.setMaxLength(2)
-            ed.setFixedSize(32, 26)
+            ed.setFixedSize(28, 26)
             ed.setAlignment(Qt.AlignmentFlag.AlignCenter)
             ed.setFont(theme.mono_font(9))
             ed.setStyleSheet(

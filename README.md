@@ -11,7 +11,7 @@
 ### A · CAN 协议分析
 | 能力 | 说明 |
 |---|---|
-| 适配协议 | `slcan`（USB-CAN-A / CANable）、ECAN-S01 协议模式（13 字节定长帧）、ECAN-S01 透明模式、自定义 AA/AB 二进制帧、原始字节透传 |
+| 适配协议 | `slcan`（USB-CAN-A / CANable）、ECAN-S01 协议模式（13 字节定长帧）、ECAN-S01 透明模式、**C3CAN 分析台文本协议（@CAN / !TX）**、自定义 AA/AB 二进制帧、原始字节透传 |
 | 报文流 | 时间戳（HH:MM:SS.mmm）、方向 RX/TX、帧类型 STD/EXT/RTR、ID、DLC、HEX、ASCII、重复计数 |
 | 过滤 | ID 白名单（逗号分隔十六进制）、关键字搜索（ID 或数据）、收发方向开关 |
 | 合并重复 | 同 ID 同数据合并成一行并累计次数，适合看周期报文的稳定性 |
@@ -21,6 +21,7 @@
 | 预设帧 | 常用帧保存成预设，双击即发；配置随程序保存 |
 | 采集 | 暂停 / 清空 / 自动滚动 / 导出 CSV |
 | 监测 | 实时帧率曲线、总线负载表盘（按实际位数 / 波特率计算）、错误计数 |
+| ID 统计 | 每个 ID 的帧数、平均周期、抖动、速率，并按稳定性判定「周期帧 / 准周期 / 事件帧 / 稀疏」，同时标出哪些数据字节在变——逆向未知协议时一眼看出报文结构和信号位置 |
 
 ### B · TTL 串口（3.3V UART，直连单片机）
 - 参数：波特率（1200~2 Mbps）、数据位 5~8、校验 N/E/O/M/S、停止位 1/1.5/2
@@ -42,6 +43,17 @@
   按误差与采样点排序给出候选，直接给出推荐值（例：48 MHz / 500 kbps → BRP=6 TSEG1=13 TSEG2=2 SJW=2 @87.5 %）
 - **协议解码**：手输 ID + 数据即时解码 CANopen / J1939，看不懂的帧退回通用信号解读
 - **帧与校验**：CRC16 Modbus / CRC16 CCITT / CRC8 / XOR / SUM8，附字节序提示
+
+---
+
+## 界面
+
+| | |
+|---|---|
+| ![CAN](docs/screenshots/01-can.png) | ![ID 统计](docs/screenshots/06-can-idstats.png) |
+| CAN 分析台：报文流 + 解码 + 曲线 | 每个 ID 的周期 / 抖动 / 变化字节统计 |
+| ![TTL](docs/screenshots/02-ttl.png) | ![RS485](docs/screenshots/04-rs485.png) |
+| TTL 3.3V 串口（AT 设备演示） | RS485 Modbus RTU 分帧 |
 
 ---
 
@@ -89,7 +101,8 @@ build.ps1                  一键打包
 assets/app.ico             多尺寸图标
 bench/
   theme.py                 色板与全局 QSS（深石墨底 + 通道强调色）
-  canbus.py                CAN 传输层：5 种适配协议编解码 + 收发线程 + 周期任务 + 统计
+  canbus.py                CAN 传输层：6 种适配协议编解码 + 收发线程 + 周期任务 + 统计
+  stats.py                 每个 ID 的周期 / 抖动 / 变化字节统计
   link.py                  串口链路：收/发线程、热插拔、控制线、参数热改
   codecs.py                分帧与校验：Raw / Line / Frame / ModbusRTU / AT + CRC 族
   serialscan.py            端口与协议自动识别（C3CAN / ECAN-S01 / slcan / AT）

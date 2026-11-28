@@ -164,6 +164,7 @@ class ToolsPage(QWidget):
         lay.setSpacing(10)
 
         left = W.Card("输入")
+        left.setFixedWidth(320)
         grid = QGridLayout()
         grid.setVerticalSpacing(8)
         self.dec_id = QLineEdit("601")
@@ -183,18 +184,22 @@ class ToolsPage(QWidget):
         self.btn_decode.setProperty("variant", "primary")
         grid.addWidget(self.btn_decode, 6, 0, 1, 2)
         left.body.addLayout(grid)
+        note = W.small_label("支持 CANopen（SDO/PDO/NMT/EMCY/心跳）与 J1939（PGN、DM1 故障码）。")
+        note.setWordWrap(True)
+        left.body.addWidget(note)
         left.body.addStretch(1)
-        left.body.addWidget(W.small_label(
-            "支持 CANopen（SDO/PDO/NMT/EMCY/心跳）与 J1939（PGN、DM1 故障码）。"))
-        lay.addWidget(left, 1)
+        lay.addWidget(left, 0, Qt.AlignmentFlag.AlignTop)
 
         right = W.Card("解码结果")
         self.dec_out = QPlainTextEdit()
         self.dec_out.setObjectName("Mono")
         self.dec_out.setReadOnly(True)
         self.dec_out.setFont(theme.mono_font(10))
+        self.dec_out.setPlaceholderText("在上面填入帧 ID 与数据，点「解码」。\n"
+                                        "例：601 / 40 00 20 01 00 00 00 00 → SDO 读请求\n"
+                                        "例：18FEEE00（扩展帧）/ 23 2B FF FF FF FF FF FF → ET1")
         right.body.addWidget(self.dec_out, 1)
-        lay.addWidget(right, 2)
+        lay.addWidget(right, 1)
 
         self.btn_decode.clicked.connect(self._decode)
         return page
@@ -236,6 +241,7 @@ class ToolsPage(QWidget):
         lay.setSpacing(10)
 
         left = W.Card("校验计算")
+        left.setFixedWidth(320)
         grid = QGridLayout()
         grid.setVerticalSpacing(8)
         self.cs_input = QLineEdit("01 03 00 00 00 01")
@@ -253,7 +259,7 @@ class ToolsPage(QWidget):
         grid.addWidget(self.btn_calc, 4, 0, 1, 2)
         left.body.addLayout(grid)
         left.body.addStretch(1)
-        lay.addWidget(left, 1)
+        lay.addWidget(left, 0, Qt.AlignmentFlag.AlignTop)
 
         right = W.Card("结果")
         self.cs_out = QPlainTextEdit()

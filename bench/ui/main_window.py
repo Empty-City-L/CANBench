@@ -28,7 +28,7 @@ def config_path() -> Path:
 class AppConfig:
     can_port: str = ""
     can_baud: int = 115200
-    can_protocol: str = "slcan"
+    can_protocol: str = "ecan_trans"   # 实机为 ECAN-S01 透明模式
     can_bitrate: int = 500
     ttl_port: str = ""
     ttl_baud: int = 115200
@@ -79,7 +79,7 @@ class NavRail(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setObjectName("Rail")
-        self.setFixedWidth(196)
+        self.setFixedWidth(184)
         self._current = 0
         self._hover = -1
         self.setMouseTracking(True)
@@ -99,7 +99,7 @@ class NavRail(QWidget):
             self.changed.emit(idx)
 
     def sizeHint(self) -> QSize:
-        return QSize(196, 600)
+        return QSize(184, 600)
 
     # ---- 交互 ----
     def _index_at(self, y: int) -> int:
@@ -233,8 +233,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.cfg = AppConfig.load()
         self.setWindowTitle("CAN Bench — MD-UCDL / C3CAN 四通道调试台")
-        self.resize(1360, 860)
-        self.setMinimumSize(1120, 720)
+        self.setMinimumSize(1000, 620)
+        self._fit_to_screen()
 
         from .can_page import CanPage
         from .serial_page import SerialPage
@@ -279,6 +279,19 @@ class MainWindow(QMainWindow):
         self._tick()
 
         self._install_shortcuts()
+
+    def _fit_to_screen(self) -> None:
+        """按可用桌面区域决定初始尺寸，避免高分屏缩放下窗口超出屏幕。"""
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        if avail is None:
+            self.resize(1360, 860)
+            return
+        w = min(1440, int(avail.width() * 0.92))
+        h = min(900, int(avail.height() * 0.9))
+        self.resize(max(1000, w), max(620, h))
+        self.move(avail.center().x() - self.width() // 2,
+                  max(avail.top(), avail.center().y() - self.height() // 2))
 
     # ---- 页面切换 ----
     def _switch(self, idx: int) -> None:

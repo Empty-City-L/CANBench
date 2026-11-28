@@ -11,6 +11,7 @@ a = Analysis(
     hiddenimports=[
         'bench', 'bench.theme', 'bench.canbus', 'bench.link', 'bench.codecs',
         'bench.serialscan', 'bench.bitrate', 'bench.decoders', 'bench.demo',
+        'bench.stats',
         'bench.ui', 'bench.ui.widgets', 'bench.ui.main_window', 'bench.ui.can_page',
         'bench.ui.serial_page', 'bench.ui.tools_page',
         'serial.tools.list_ports',

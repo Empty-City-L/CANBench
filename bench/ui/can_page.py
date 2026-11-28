@@ -14,10 +14,11 @@ from collections import deque
 from typing import Deque, List, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
                                QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QTabWidget,
-                               QVBoxLayout, QWidget)
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import theme
 from ..canbus import CanFrame, CanLink, PROTOCOL_LABELS, enumerate_ports, frame_bits
@@ -49,6 +50,9 @@ class CanPage(QWidget):
         self._tx_frames = 0
         self._rx_bytes = 0
         self._errors = 0
+        from ..stats import CanStatistics
+        self.stats_table = CanStatistics()
+        self._last_stats_refresh = 0.0
         self.presets: List[str] = list(self.cfg.can_presets or []) or [
             "123 | 8 | 11 22 33 44 55 66 77 88",
             "0CF00400 | 8 | E8 13 00 00 00 7D 00 00 | ext",
@@ -314,9 +318,9 @@ class CanPage(QWidget):
         right.addWidget(det)
 
         pre = W.Card("预设帧")
-        pre.setMinimumHeight(190)
+        pre.setMinimumHeight(140)
         self.preset_list = QListWidget()
-        self.preset_list.setMinimumHeight(96)
+        self.preset_list.setMinimumHeight(64)
         self.preset_list.setFont(theme.mono_font(9))
         self.preset_list.setStyleSheet(
             f"QListWidget {{ background:{theme.BG_INPUT}; border:1px solid {theme.LINE};"
@@ -373,6 +377,22 @@ class CanPage(QWidget):
         self.btn_stop_all.setFixedWidth(90)
         pl.addWidget(self.btn_stop_all, 0, Qt.AlignmentFlag.AlignRight)
         tabs.addTab(per_box, "周期任务")
+
+        # 每个 ID 的统计：帧数 / 周期 / 抖动 / 变化字节
+        stat_box = QWidget()
+        stl = QVBoxLayout(stat_box)
+        stl.setContentsMargins(4, 6, 4, 4)
+        self.id_table = QTableWidget(0, 9)
+        self.id_table.setHorizontalHeaderLabels(
+            ["ID", "类型", "帧数", "平均周期", "抖动", "速率", "性质", "变化字节", "最新数据"])
+        self.id_table.verticalHeader().setVisible(False)
+        self.id_table.setShowGrid(False)
+        self.id_table.setAlternatingRowColors(True)
+        self.id_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.id_table.setFont(theme.mono_font(9))
+        self.id_table.horizontalHeader().setStretchLastSection(True)
+        stl.addWidget(self.id_table, 1)
+        tabs.addTab(stat_box, "ID 统计")
         bottom.body.addWidget(tabs)
         vsplit.addWidget(bottom)
         vsplit.setStretchFactor(0, 5)
@@ -414,6 +434,14 @@ class CanPage(QWidget):
             idx = self.port_cb.findData(self.cfg.can_port)
             if idx >= 0:
                 self.port_cb.setCurrentIndex(idx)
+        elif ports:
+            # 优先 CH344（调试器 CAN 通道），其次第一个可用串口
+            for i, p in enumerate(ports):
+                if "CH344" in p.label.upper() or "CAN" in p.label.upper():
+                    self.port_cb.setCurrentIndex(i)
+                    break
+            else:
+                self.port_cb.setCurrentIndex(0)
         self.log.log("debug", f"发现 {len(ports)} 个串口")
 
     def action_toggle_link(self) -> None:
@@ -468,7 +496,11 @@ class CanPage(QWidget):
                 idx = self.port_cb.findData(r.port)
                 if idx >= 0:
                     self.port_cb.setCurrentIndex(idx)
-                    self.baud_cb.setCurrentText(str(r.baud))
+                self.baud_cb.setCurrentText(str(r.baud))
+                proto = self.proto_cb.findData("c3can")
+                if proto >= 0:
+                    self.proto_cb.setCurrentIndex(proto)
+                self.log.log("ok", f"已自动切换到 C3CAN 协议 @ {r.baud}")
 
     def _toggle_demo(self, on: bool) -> None:
         try:
@@ -497,6 +529,7 @@ class CanPage(QWidget):
         self.buf.append(frame)
         self.bit_window.append((time.monotonic(),
                                 frame_bits(frame.dlc, frame.extended, frame.rtr)))
+        self.stats_table.add(frame)
         if len(self.buf) > 5000:
             del self.buf[:2500]
 
@@ -526,6 +559,35 @@ class CanPage(QWidget):
             lines = [f"{name:<10} 0x{f['frame'].can_id:03X}  {f['period'] * 1000:>6.0f} ms"
                      f"  已发 {f['sent']}" for name, f in self.link._periodic.items()]
             self.period_list.setPlainText("\n".join(lines))
+        if now - self._last_stats_refresh >= 0.6:
+            self._last_stats_refresh = now
+            self._refresh_id_table()
+
+    def _refresh_id_table(self) -> None:
+        rows = self.stats_table.rows()
+        self.id_table.setRowCount(len(rows))
+        for r, st in enumerate(rows):
+            values = [
+                st.id_text(), st.kind, str(st.count),
+                f"{st.avg_period_ms:.1f} ms" if st.periods else "—",
+                f"{st.jitter_ms:.1f} ms" if st.periods else "—",
+                f"{st.rate_hz:.1f} Hz" if st.rate_hz else "—",
+                st.nature(), st.changing_bytes(), st.last_data.hex(" ").upper() or "—",
+            ]
+            for c, v in enumerate(values):
+                item = QTableWidgetItem(v)
+                if c in (2, 3, 4, 5):
+                    item.setTextAlignment(int(Qt.AlignmentFlag.AlignRight
+                                              | Qt.AlignmentFlag.AlignVCenter))
+                if c == 6:
+                    color = {"周期帧": theme.OK, "准周期": theme.WARN,
+                             "事件帧": theme.INFO, "稀疏": theme.TEXT_MUTE}.get(v)
+                    if color:
+                        item.setForeground(QColor(color))
+                if c == 8:
+                    item.setForeground(QColor(theme.TEXT_DIM))
+                self.id_table.setItem(r, c, item)
+        self.id_table.resizeColumnsToContents()
 
     # ------------------------------------------------------------ 表操作
     def _set_paused(self, on: bool) -> None:
@@ -539,6 +601,8 @@ class CanPage(QWidget):
     def action_clear(self) -> None:
         self.model.clear()
         self.detail.clear()
+        self.stats_table.reset()
+        self.id_table.setRowCount(0)
 
     def _set_merge(self, on: bool) -> None:
         self.model.merge = on
