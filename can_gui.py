@@ -58,7 +58,7 @@ class App:
 
         ttk.Label(top, text="CAN 协议:").grid(row=0, column=5, padx=4)
         self.proto_cb = ttk.Combobox(top, values=["ecan_protol", "ecan_trans", "slcan", "binary", "raw"], width=13, state="readonly")
-        self.proto_cb.set("ecan_protol")
+        self.proto_cb.set("ecan_trans")
         self.proto_cb.grid(row=0, column=6, padx=4)
 
         ttk.Label(top, text="CAN 波特率(kbps):").grid(row=0, column=7, padx=4)
