@@ -179,15 +179,32 @@ class ECANProtolProtocol(CanProtocol):
 
 
 class ECANTransProtocol(CanProtocol):
-    """ECAN-S01 透明模式：串口只收发数据域；可选带帧信息/ID（AT+MSG=1,1）。"""
+    """ECAN-S01 透明模式（TRANS）。
+
+    两种输出格式，由模块的 AT+MSG 决定：
+      AT+MSG=0,0  → 只有数据域，长度等于实际 DLC（实测 DLC=3 只吐 3 字节）。
+                    串口侧没有帧边界，也就无法从字节流恢复帧长，短帧一来就永久错位；
+                    只适合总线全是 8 字节帧的场合。
+      AT+MSG=1,1  → [帧信息 1B][帧 ID 2B/4B 大端][数据 DLC 字节]，
+                    实测 ID=0x123 DLC=8 → 08 01 23 + 8 字节，可正确分帧。
+    帧信息：bit7=扩展帧，bit6=远程帧，bit3..0=DLC。
+    """
     name = "ecan_trans"
 
-    def __init__(self, with_info: bool = False, data_len: int = 8) -> None:
+    def __init__(self, with_info: bool = True, data_len: int = 8) -> None:
         self.with_info = with_info
         self.data_len = max(1, min(8, data_len))
 
     def encode(self, frame: CanFrame) -> bytes:
-        return bytes(frame.data[:self.data_len]).ljust(self.data_len, b"\x00")
+        if self.with_info:
+            info = min(frame.dlc or len(frame.data), 8)
+            if frame.extended:
+                info |= 0x80
+            if frame.rtr:
+                info |= 0x40
+            idb = frame.can_id.to_bytes(4 if frame.extended else 2, "big")
+            return bytes([info]) + idb + bytes(frame.data[:8])
+        return bytes(frame.data[:self.data_len])
 
     def decode(self, buf: bytearray) -> List[CanFrame]:
         out: List[CanFrame] = []
@@ -338,6 +355,7 @@ PROTOCOLS: Dict[str, type[CanProtocol]] = {
     "slcan": SlcanProtocol,
     "ecan_protol": ECANProtolProtocol,
     "ecan_trans": ECANTransProtocol,
+    "ecan_trans_raw": ECANTransProtocol,   # 同一实现，构造时传 with_info=False
     "binary": BinaryProtocol,
     "c3can": C3CANProtocol,
     "raw": RawProtocol,
@@ -346,7 +364,8 @@ PROTOCOLS: Dict[str, type[CanProtocol]] = {
 PROTOCOL_LABELS = {
     "slcan": "slcan（USB-CAN-A / CANable）",
     "ecan_protol": "ECAN-S01 协议模式（13 字节帧）",
-    "ecan_trans": "ECAN-S01 透明模式（仅数据域）",
+    "ecan_trans": "ECAN-S01 透明模式 · 带帧信息（AT+MSG=1,1）",
+    "ecan_trans_raw": "ECAN-S01 透明模式 · 仅数据域（全 8 字节帧）",
     "binary": "自定义二进制 AA/AB 帧",
     "c3can": "C3CAN 分析台文本协议（@CAN / !TX）",
     "raw": "原始字节透传",
@@ -393,10 +412,15 @@ class CanLink:
         self.port = port
         self.baudrate = baudrate
         self.protocol_name = protocol
-        self.protocol: CanProtocol = PROTOCOLS.get(protocol, SlcanProtocol)()
+        proto_cls = PROTOCOLS.get(protocol, SlcanProtocol)
         if protocol == "ecan_trans":
-            self.protocol = ECANTransProtocol()
+            self.protocol: CanProtocol = ECANTransProtocol(with_info=True)
+        elif protocol == "ecan_trans_raw":
+            self.protocol = ECANTransProtocol(with_info=False)
+        else:
+            self.protocol = proto_cls()
         self.bitrate_kbps = bitrate_kbps
+        self.auto_configure = True
         self.on_frame = on_frame
         self.on_log = on_log or (lambda lvl, msg: None)
         self.on_closed = on_closed
@@ -476,6 +500,17 @@ class CanLink:
             return False
         self.serial_port = handle
 
+        # 模块配置必须抢在接收线程启动之前：否则 RX 线程会把 AT 模式的
+        # 应答（"AT MODE" / "+OK"）读走，配置判定必然失败。
+        cmd = self.protocol.open_cmd(self.bitrate_kbps)
+        if cmd:
+            try:
+                self.serial_port.write(cmd)
+            except Exception:  # noqa: BLE001
+                pass
+        if self.protocol_name == "ecan_trans" and self.auto_configure:
+            self._configure_ecan()
+
         self._running = True
         self._rx_thread = threading.Thread(target=self._rx_loop, name="can-rx", daemon=True)
         self._rx_thread.start()
@@ -486,15 +521,55 @@ class CanLink:
                                                  name="can-periodic", daemon=True)
         self._periodic_thread.start()
 
-        cmd = self.protocol.open_cmd(self.bitrate_kbps)
-        if cmd:
-            try:
-                self.serial_port.write(cmd)
-            except Exception:  # noqa: BLE001
-                pass
         self.on_log("info", f"{self.port} @ {self.baudrate} 已打开，协议 {self.protocol_name}"
                             f"，CAN {self.bitrate_kbps} kbps")
         return True
+
+    # ---- ECAN-S01 自动配置 ----
+    def _configure_ecan(self) -> None:
+        """让 ECAN-S01 输出「帧信息 + 帧 ID + 数据」，否则短帧会导致整条流错位。
+
+        流程：+++ 进 AT → AT+MSG=1,1 → AT+EXAT 退出。
+        必须在接收线程启动前同步执行（RX 线程会抢占串口读）。失败只记日志，
+        不影响后续接收。
+        """
+        try:
+            ser = self.serial_port
+            if ser is None:
+                return
+
+            def drain(seconds: float = 0.15) -> bytes:
+                end = time.monotonic() + seconds
+                buf = bytearray()
+                while time.monotonic() < end:
+                    n = getattr(ser, "in_waiting", 0) or 0
+                    if n:
+                        buf += ser.read(n)
+                    else:
+                        time.sleep(0.02)
+                return bytes(buf)
+
+            drain(0.1)
+            ser.write(b"+++")
+            time.sleep(0.12)
+            ser.write(b"AT")
+            time.sleep(0.25)
+            hello = drain(0.2)
+            if b"AT MODE" not in hello:
+                self.on_log("debug", "ECAN-S01 未进入 AT 模式，保持当前输出格式")
+                return
+            ser.write(b"AT+MSG=1,1\r\n")
+            time.sleep(0.2)
+            resp = drain(0.2)
+            ser.write(b"AT+EXAT\r\n")
+            time.sleep(0.2)
+            drain(0.15)
+            if b"+OK" in resp:
+                self.on_log("info", "ECAN-S01 已设为带帧信息输出（AT+MSG=1,1）")
+            else:
+                self.on_log("warn", f"设置 MSG 失败：{resp[:40]!r}")
+        except Exception as exc:  # noqa: BLE001
+            self.on_log("debug", f"ECAN-S01 自动配置跳过：{exc}")
 
     def close(self, reason: str = "用户关闭") -> None:
         if not self._running and self.serial_port is None:

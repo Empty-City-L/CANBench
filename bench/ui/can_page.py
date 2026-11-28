@@ -26,7 +26,43 @@ from . import widgets as W
 from .scan_worker import AsyncTask, ScanWorker
 
 BAUDRATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 2000000]
+
+#: 选中协议时给一句提示，避免「协议和硬件对不上」这种最常见的坑
+_PROTO_HINT = {
+    "slcan": "slcan 需要设备本身支持 slcan 固件；ECAN-S01 之类透明模块用这个协议收不到帧。",
+    "ecan_protol": "需要先给模块发 AT+MODE=PROTOL 并重启，否则帧会错位。",
+    "ecan_trans": "带帧信息模式（AT+MSG=1,1），ID/DLC 都能解析；打开时会自动检测并设置。",
+    "c3can": "C3CAN 分析台是 @CAN 文本协议，串口波特率通常 921600。",
+    "binary": "自定义 AA/AB 帧，仅适用于按此格式发帧的固件。",
+    "raw": "原始透传不做帧解析，适合抓未知适配器的字节流。",
+}
 BITRATES = [10, 20, 50, 100, 125, 250, 500, 800, 1000]
+
+
+def _guess_can_index(ports) -> int:
+    """猜哪个串口是 CAN 通道。
+
+    优先级：CH344-A（调试器的 CAN 口）> 描述里含 CAN > C3CAN 分析台（303A:1001）
+    > 第一个非蓝牙端口 > 0。只按标签模糊匹配会把 CH344-C（RS232）当成 CAN，
+    因此 A/B/C/D 这类后缀要精确判断。
+    """
+    def label_of(p) -> str:
+        return (getattr(p, "label", "") or "").upper()
+
+    # CH344 的描述形如 "USB-Enhanced-SERIAL-A CH344 (COM22)"，A/B/C/D 是通道号，
+    # A 口接的是 CAN（见联调测试报告），所以优先匹配 SERIAL-A。
+    for p in ports:
+        lab = label_of(p)
+        if "CH344" in lab and ("SERIAL-A" in lab or "-A CH344" in lab):
+            return ports.index(p)
+    for p in ports:
+        lab = label_of(p)
+        if "CAN" in lab and "CH344" not in lab:
+            return ports.index(p)
+    for p in ports:
+        if "BTHENUM" not in (getattr(p, "hwid", "") or "").upper():
+            return ports.index(p)
+    return 0
 
 
 class LinkBridge(QObject):
@@ -52,6 +88,8 @@ class CanPage(QWidget):
         self._rx_bytes = 0
         self._errors = 0
         self._open_task = None
+        self._opened_at = 0.0
+        self._hint_shown = False
         from ..stats import CanStatistics
         self.stats_table = CanStatistics()
         self._last_stats_refresh = 0.0
@@ -152,8 +190,9 @@ class CanPage(QWidget):
         row.addLayout(br)
         conn.body.addLayout(row)
 
-        self.hint = QLabel("slcan 用于 USB-CAN-A / CANable；ECAN-S01 协议模式可收发任意 ID；"
-                           "透明模式仅透传 8 字节数据域，帧 ID 由模块 AT 指令固定。")
+        self.hint = QLabel("slcan 用于 USB-CAN-A / CANable；ECAN-S01 推荐「协议模式」或"
+                           "「透明模式·带帧信息」（连接时自动设置 AT+MSG=1,1）；仅数据域的透明模式"
+                           "遇到短帧会错位，只适合全 8 字节帧的总线。")
         self.hint.setObjectName("Hint")
         conn.body.addWidget(self.hint)
         conn.body.addWidget(W.hline())
@@ -438,13 +477,7 @@ class CanPage(QWidget):
             if idx >= 0:
                 self.port_cb.setCurrentIndex(idx)
         elif ports:
-            # 优先 CH344（调试器 CAN 通道），其次第一个可用串口
-            for i, p in enumerate(ports):
-                if "CH344" in p.label.upper() or "CAN" in p.label.upper():
-                    self.port_cb.setCurrentIndex(i)
-                    break
-            else:
-                self.port_cb.setCurrentIndex(0)
+            self.port_cb.setCurrentIndex(_guess_can_index(ports))
         self.log.log("debug", f"发现 {len(ports)} 个串口")
 
     def action_toggle_link(self) -> None:
@@ -496,6 +529,9 @@ class CanPage(QWidget):
         self.chip.set_text(f"{port} · {bitrate} kbps", theme.OK)
         self.status_cb("CAN 已连接", theme.OK,
                        f"{port} · {proto} · {baud} bps · CAN {bitrate} kbps")
+        self._opened_at = time.time()
+        self._hint_shown = False
+        self.log.log("info", _PROTO_HINT.get(proto, ""))
 
     def _on_link_open_failed(self, msg: str) -> None:
         self._open_task = None
@@ -653,6 +689,14 @@ class CanPage(QWidget):
             lines = [f"{name:<10} 0x{f['frame'].can_id:03X}  {f['period'] * 1000:>6.0f} ms"
                      f"  已发 {f['sent']}" for name, f in self.link._periodic.items()]
             self.period_list.setPlainText("\n".join(lines))
+        if (self.link and not self._hint_shown and self._opened_at
+                and self._rx_frames == 0 and now - self._opened_at > 6.0):
+            self._hint_shown = True
+            self.log.log("warn", "已连接 6 秒仍未收到任何数据："
+                                 "检查 CANH/CANL 是否接到同一条总线、共地、120Ω 终端电阻；"
+                                 "ECAN-S01 在透明模式下，总线上没有其它节点发帧就不会有数据。")
+            self.status_cb("CAN 已连接但无数据", theme.WARN,
+                           "检查总线接线 / 终端电阻 / 波特率")
         if now - self._last_stats_refresh >= 0.6:
             self._last_stats_refresh = now
             self._refresh_id_table()

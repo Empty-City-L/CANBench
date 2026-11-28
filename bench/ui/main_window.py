@@ -24,8 +24,12 @@ def config_path() -> Path:
     return base / "config.json"
 
 
+CONFIG_VERSION = 2
+
+
 @dataclass
 class AppConfig:
+    config_version: int = CONFIG_VERSION
     can_port: str = ""
     can_baud: int = 115200
     can_protocol: str = "ecan_trans"   # 实机为 ECAN-S01 透明模式
@@ -46,13 +50,28 @@ class AppConfig:
     def load(cls) -> "AppConfig":
         try:
             raw = json.loads(config_path().read_text("utf-8"))
-            cfg = cls()
-            for k, v in raw.items():
-                if hasattr(cfg, k):
-                    setattr(cfg, k, v)
-            return cfg
         except Exception:
             return cls()
+        cfg = cls()
+        for k, v in raw.items():
+            if hasattr(cfg, k):
+                setattr(cfg, k, v)
+        cls._migrate(cfg, int(raw.get("config_version", 1) or 1))
+        return cfg
+
+    @staticmethod
+    def _migrate(cfg: "AppConfig", from_version: int) -> None:
+        """旧配置文件里可能存着过时默认值，逐版修正。
+
+        v1 的 CAN 默认协议是 slcan，但实机 CAN 口是 ECAN-S01（透明模式）。
+        旧文件会把 slcan 带进来，导致打开端口后一帧都收不到——这里按版本号
+        纠正一次，之后用户自己的选择会正常保存。
+        """
+        if from_version < 2 and cfg.can_protocol == "slcan":
+            cfg.can_protocol = "ecan_trans"
+            if not cfg.can_baud or cfg.can_baud == 115200:
+                cfg.can_baud = 115200
+        cfg.config_version = CONFIG_VERSION
 
     def save(self) -> None:
         try:
