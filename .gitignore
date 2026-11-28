@@ -1,0 +1,10 @@
+# 编译产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+*.bin
+*.elf
+*.map
+*.log
