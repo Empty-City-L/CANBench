@@ -413,6 +413,52 @@ class CanLink:
         self.last_error = ""
 
     # ---- 生命周期 ----
+    def _open_guarded(self, timeout: float = 4.0):
+        """带时限地打开串口，返回 (handle, 错误说明)。
+
+        蓝牙串口、被占用的口、半掉线的 USB 转串口都可能让 Serial() 阻塞十几秒；
+        这里把 open 放进子线程，超时就放弃，避免 UI 无响应。
+        """
+        if serial is None:
+            return None, "未安装 pyserial"
+        box: dict = {}
+        gate = threading.Lock()
+
+        def worker() -> None:
+            try:
+                if "://" in self.port:
+                    handle = serial.serial_for_url(self.port, timeout=0.05)
+                else:
+                    handle = serial.Serial(
+                        port=self.port, baudrate=self.baudrate, bytesize=8,
+                        parity="N", stopbits=1, timeout=0.02,
+                        rtscts=False, dsrdtr=False,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                with gate:
+                    box["err"] = exc
+                return
+            with gate:
+                if box.get("abandoned"):
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
+                    return
+                box["ser"] = handle
+
+        thread = threading.Thread(target=worker, name="can-open", daemon=True)
+        thread.start()
+        thread.join(timeout)
+        if thread.is_alive():
+            with gate:
+                box["abandoned"] = True
+            return None, f"打开超时（{timeout:.0f} s）：端口被占用或是蓝牙/虚拟串口"
+        with gate:
+            if "ser" in box:
+                return box["ser"], ""
+            return None, self._friendly_error(box.get("err"))
+
     @property
     def is_open(self) -> bool:
         return bool(self.serial_port and getattr(self.serial_port, "is_open", False))
@@ -422,20 +468,13 @@ class CanLink:
             self.last_error = "未安装 pyserial"
             self.on_log("error", self.last_error)
             return False
-        try:
-            if self.port.startswith("loop://"):
-                self.serial_port = serial.serial_for_url(self.port, timeout=0.05)
-            else:
-                self.serial_port = serial.Serial(
-                    port=self.port, baudrate=self.baudrate, bytesize=8,
-                    parity="N", stopbits=1, timeout=0.02,
-                    rtscts=False, dsrdtr=False,
-                )
-        except Exception as exc:  # noqa: BLE001
-            self.last_error = self._friendly_error(exc)
+        handle, err = self._open_guarded()
+        if handle is None:
+            self.last_error = err
             self.on_log("error", f"打开 {self.port} 失败：{self.last_error}")
             self.serial_port = None
             return False
+        self.serial_port = handle
 
         self._running = True
         self._rx_thread = threading.Thread(target=self._rx_loop, name="can-rx", daemon=True)

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout, Q
 from .. import theme
 from ..canbus import CanFrame, CanLink, PROTOCOL_LABELS, enumerate_ports, frame_bits
 from . import widgets as W
+from .scan_worker import AsyncTask, ScanWorker
 
 BAUDRATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 2000000]
 BITRATES = [10, 20, 50, 100, 125, 250, 500, 800, 1000]
@@ -50,9 +51,11 @@ class CanPage(QWidget):
         self._tx_frames = 0
         self._rx_bytes = 0
         self._errors = 0
+        self._open_task = None
         from ..stats import CanStatistics
         self.stats_table = CanStatistics()
         self._last_stats_refresh = 0.0
+        self._scan_worker = None
         self.presets: List[str] = list(self.cfg.can_presets or []) or [
             "123 | 8 | 11 22 33 44 55 66 77 88",
             "0CF00400 | 8 | E8 13 00 00 00 7D 00 00 | ext",
@@ -448,6 +451,8 @@ class CanPage(QWidget):
         if self.link and self.link.is_open:
             self.link.close("用户关闭")
             return
+        if self._open_task is not None:
+            return
         port = self.port_cb.currentData()
         if not port:
             QMessageBox.information(self, "提示", "没有可用串口，请检查 USB 连接后刷新。")
@@ -459,19 +464,45 @@ class CanPage(QWidget):
         except ValueError:
             QMessageBox.warning(self, "参数错误", "波特率必须是整数。")
             return
-        self.link = CanLink(port, baud, proto, bitrate,
-                            on_frame=self.bridge.frame.emit,
-                            on_log=self.bridge.log.emit,
-                            on_closed=self.bridge.closed.emit)
-        if self.link.open():
-            self.cfg.can_port, self.cfg.can_baud = port, baud
-            self.cfg.can_protocol, self.cfg.can_bitrate = proto, bitrate
-            self.btn_open.setText("关闭链路")
-            self.chip.set_text(f"{port} · {bitrate} kbps", theme.OK)
-            self.status_cb("CAN 已连接", theme.OK,
-                           f"{port} · {proto} · {baud} bps · CAN {bitrate} kbps")
-        else:
-            self.link = None
+        link = CanLink(port, baud, proto, bitrate,
+                       on_frame=self.bridge.frame.emit,
+                       on_log=self.bridge.log.emit,
+                       on_closed=self.bridge.closed.emit)
+        # 打开串口可能阻塞几秒（蓝牙/虚拟/被占用的口），放到后台线程，界面照常响应
+        self.btn_open.setEnabled(False)
+        self.btn_open.setText("打开中…")
+        self.status_cb("正在打开", theme.ACCENT_CAN, f"{port} @ {baud}")
+        task = AsyncTask(link.open, parent=self)
+        task.done.connect(lambda ok, l=link, p=port, b=baud, pr=proto, br=bitrate:
+                          self._on_link_opened(bool(ok), l, p, b, pr, br))
+        task.failed.connect(lambda msg: self._on_link_open_failed(msg))
+        self._open_task = task
+        task.start()
+
+    def _on_link_opened(self, ok: bool, link, port: str, baud: int,
+                        proto: str, bitrate: int) -> None:
+        self._open_task = None
+        self.btn_open.setEnabled(True)
+        if not ok:
+            self.btn_open.setText("打开链路")
+            self.chip.set_text("未连接", theme.TEXT_FAINT)
+            self.status_cb("打开失败", theme.ERR, link.last_error)
+            self.log.log("error", link.last_error)
+            return
+        self.link = link
+        self.cfg.can_port, self.cfg.can_baud = port, baud
+        self.cfg.can_protocol, self.cfg.can_bitrate = proto, bitrate
+        self.btn_open.setText("关闭链路")
+        self.chip.set_text(f"{port} · {bitrate} kbps", theme.OK)
+        self.status_cb("CAN 已连接", theme.OK,
+                       f"{port} · {proto} · {baud} bps · CAN {bitrate} kbps")
+
+    def _on_link_open_failed(self, msg: str) -> None:
+        self._open_task = None
+        self.btn_open.setEnabled(True)
+        self.btn_open.setText("打开链路")
+        self.status_cb("打开失败", theme.ERR, msg)
+        self.log.log("error", f"打开异常：{msg}")
 
     def _on_closed(self, reason: str) -> None:
         self.btn_open.setText("打开链路")
@@ -483,24 +514,87 @@ class CanPage(QWidget):
         self.log.log(level, text)
 
     def _scan(self) -> None:
-        self.log.log("info", "开始端口识别（可能占用串口数秒）……")
-        try:
-            from ..serialscan import scan_all
-            results = scan_all(quick=True)
-        except Exception as exc:  # noqa: BLE001
-            self.log.log("error", f"识别失败：{exc}")
+        if self._scan_worker is not None and self._scan_worker.running:
+            self._scan_worker.cancel()
+            self.btn_scan.setText("取消中…")
+            self.btn_scan.setEnabled(False)
+            self.log.log("info", "已请求取消识别，当前端口收尾后立即停止…")
             return
-        for r in results:
-            self.log.log("info", f"{r.port} @ {r.baud}: {r.verdict}  {r.sample[:50]}")
-            if "C3CAN" in r.verdict:
-                idx = self.port_cb.findData(r.port)
+        busy = []
+        if self.link and self.link.is_open:
+            busy.append(self.link.port)
+        # 先试当前选中的端口：多数情况下第一次试探就能出结果
+        ports = list(enumerate_ports())
+        current = self.port_cb.currentData()
+        if current:
+            ports.sort(key=lambda p: 0 if p.device == current else 1)
+        self._scan_worker = ScanWorker(quick=True, skip_busy=busy, ports=ports,
+                                       parent=self)
+        self._scan_worker.progress.connect(self._on_scan_progress)
+        self._scan_worker.port_started.connect(self._on_scan_port)
+        self._scan_worker.found.connect(self._on_scan_found)
+        self._scan_worker.finished_.connect(self._on_scan_done)
+        self._scan_worker.failed.connect(lambda msg: self.log.log("error", f"识别异常：{msg}"))
+        self.btn_scan.setText("取消识别")
+        self.log.log("info", f"开始识别 {len(ports)} 个端口（后台线程，可随时取消）。")
+        self.status_cb("端口识别中", theme.ACCENT_CAN, "后台扫描，不影响界面")
+        self._scan_worker.start()
+
+    def _on_scan_port(self, port: str, index: int, total: int) -> None:
+        self.log.log("info", f"[{index}/{total}] 试探 {port} …")
+        self.status_cb("端口识别中", theme.ACCENT_CAN, f"[{index}/{total}] {port}")
+
+    def _on_scan_progress(self, port: str, baud: int) -> None:
+        self.status_cb("端口识别中", theme.ACCENT_CAN, f"{port} @ {baud}")
+
+    def _on_scan_found(self, row) -> None:
+        level = "ok" if row.score >= 0.7 else "info"
+        text = f"{row.port} @ {row.baud}: {row.verdict}"
+        if row.sample:
+            text += f"   {row.sample[:50]}"
+        self.log.log(level, text)
+
+    def _on_scan_done(self, results) -> None:
+        self.btn_scan.setText("一键识别")
+        self.btn_scan.setEnabled(True)
+        self._scan_worker = None
+        if not results:
+            self.status_cb("识别结束", theme.TEXT_FAINT, "没有可用串口")
+            return
+        best = results[0]
+        if best.score >= 0.7:
+            idx = self.port_cb.findData(best.port)
+            if idx >= 0:
+                self.port_cb.setCurrentIndex(idx)
+            self.baud_cb.setCurrentText(str(best.baud))
+            proto = "c3can" if "C3CAN" in best.verdict else None
+            if proto:
+                pidx = self.proto_cb.findData(proto)
+                if pidx >= 0:
+                    self.proto_cb.setCurrentIndex(pidx)
+            self.chip.set_text(f"已识别 {best.port}", theme.OK)
+            self.status_cb("识别完成", theme.OK,
+                           f"{best.port} · {best.verdict} · {best.baud}")
+            self.log.log("ok", f"最佳匹配：{best.port} @ {best.baud} → {best.verdict}")
+        else:
+            answered = [r for r in results
+                        if r.verdict not in ("无响应",)
+                        and not r.verdict.startswith("蓝牙")
+                        and not r.verdict.startswith("正在使用")]
+            if answered:
+                detail = f"{answered[0].port} · {answered[0].verdict}"
+            else:
+                tried = len([r for r in results if r.verdict == "无响应"
+                             or r.verdict.startswith("无法打开")])
+                detail = f"{tried} 个端口无应答"
+            self.status_cb("识别结束", theme.TEXT_FAINT, f"未发现可识别设备（{detail}）")
+            self.log.log("warn", "没有端口给出特征应答：确认设备已上电、驱动正常，"
+                                 "或手动选串口 + 适配协议。")
+            # 端口在但没人应答时，把最高分端口先选上，省得用户再翻下拉框
+            if best.verdict == "无响应":
+                idx = self.port_cb.findData(best.port)
                 if idx >= 0:
                     self.port_cb.setCurrentIndex(idx)
-                self.baud_cb.setCurrentText(str(r.baud))
-                proto = self.proto_cb.findData("c3can")
-                if proto >= 0:
-                    self.proto_cb.setCurrentIndex(proto)
-                self.log.log("ok", f"已自动切换到 C3CAN 协议 @ {r.baud}")
 
     def _toggle_demo(self, on: bool) -> None:
         try:

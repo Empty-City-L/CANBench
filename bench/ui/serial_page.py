@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout, Q
 from .. import theme
 from ..canbus import enumerate_ports
 from . import widgets as W
+from .scan_worker import AsyncTask
 
 BAUDRATES = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400,
              460800, 921600, 1000000, 2000000]
@@ -77,6 +78,7 @@ class SerialPage(QWidget):
         self.status_cb = status_cb
         self.link = None
         self.demo = None
+        self._open_task = None
         self._paused = False
         self._repeat_on = False
         self._repeat_timer: Optional[QTimer] = None
@@ -370,6 +372,8 @@ class SerialPage(QWidget):
         if self.link and self.link.is_open:
             self.link.close("用户关闭")
             return
+        if self._open_task is not None:
+            return
         port = self.port_cb.currentData()
         if not port:
             QMessageBox.information(self, "提示", "没有可用串口，请检查 USB 连接后刷新。")
@@ -384,7 +388,7 @@ class SerialPage(QWidget):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "缺少模块", f"串口链路模块加载失败：{exc}")
             return
-        self.link = SerialLink(
+        link = SerialLink(
             port=port, baudrate=baud,
             bytesize=int(self.data_cb.currentText()),
             parity=self.parity_cb.currentData(),
@@ -394,17 +398,42 @@ class SerialPage(QWidget):
             on_log=lambda lvl, msg: self.bridge.log.emit(lvl, msg),
             on_closed=lambda reason: self.bridge.closed.emit(reason),
         )
-        if self.link.open():
-            setattr(self.cfg, f"{self.channel}_port", port)
-            setattr(self.cfg, f"{self.channel}_baud", baud)
-            self.btn_open.setText("关闭端口")
-            self.chip.set_text(f"{port} @ {baud}", theme.OK)
-            self.status_cb(f"{self.channel.upper()} 已连接", theme.OK,
-                           f"{port} · {baud} {self.data_cb.currentText()}"
-                           f"{self.parity_cb.currentData()}{self.stop_cb.currentData()} · "
-                           f"{self.frame_cb.currentText()}")
-        else:
-            self.link = None
+        # 打开串口可能阻塞（蓝牙/虚拟/被占用的口），放后台线程，界面不假死
+        self.btn_open.setEnabled(False)
+        self.btn_open.setText("打开中…")
+        self.status_cb("正在打开", self.meta["accent"], f"{port} @ {baud}")
+        task = AsyncTask(link.open, parent=self)
+        task.done.connect(lambda ok, l=link, p=port, b=baud:
+                          self._on_link_opened(bool(ok), l, p, b))
+        task.failed.connect(self._on_link_open_failed)
+        self._open_task = task
+        task.start()
+
+    def _on_link_opened(self, ok: bool, link, port: str, baud: int) -> None:
+        self._open_task = None
+        self.btn_open.setEnabled(True)
+        if not ok:
+            self.btn_open.setText("打开端口")
+            self.chip.set_text("未连接", theme.TEXT_FAINT)
+            self.status_cb("打开失败", theme.ERR, link.last_error)
+            self.log.log("error", link.last_error)
+            return
+        self.link = link
+        setattr(self.cfg, f"{self.channel}_port", port)
+        setattr(self.cfg, f"{self.channel}_baud", baud)
+        self.btn_open.setText("关闭端口")
+        self.chip.set_text(f"{port} @ {baud}", theme.OK)
+        self.status_cb(f"{self.channel.upper()} 已连接", theme.OK,
+                       f"{port} · {baud} {self.data_cb.currentText()}"
+                       f"{self.parity_cb.currentData()}{self.stop_cb.currentData()} · "
+                       f"{self.frame_cb.currentText()}")
+
+    def _on_link_open_failed(self, msg: str) -> None:
+        self._open_task = None
+        self.btn_open.setEnabled(True)
+        self.btn_open.setText("打开端口")
+        self.status_cb("打开失败", theme.ERR, msg)
+        self.log.log("error", f"打开异常：{msg}")
 
     def _make_codec(self):
         mode = self.frame_cb.currentData()

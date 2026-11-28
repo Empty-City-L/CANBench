@@ -323,18 +323,55 @@ class SerialLink:
 
         return self._open_with(factory)
 
-    def _open_with(self, factory: Callable[[], Any]) -> bool:
-        """公共打开流程：factory 负责真正创建 serial 对象。"""
+    def _open_with(self, factory: Callable[[], Any], timeout: float = 4.0) -> bool:
+        """公共打开流程：factory 负责真正创建 serial 对象。
+
+        打开动作放在子线程里跑，超过 timeout 秒视为阻塞（蓝牙串口、半掉线的
+        USB 转串口、被驱动挂住的端口都会这样），直接报错返回，绝不让调用方
+        （通常是 UI 线程）卡死。超时后被放弃的句柄由子线程自己关掉。
+        """
         if self._open:
             self._log("warn", "串口 %s 已经打开" % self.port)
             return True
-        try:
-            ser = factory()
-        except Exception as exc:
+        box: Dict[str, Any] = {}
+        gate = threading.Lock()
+
+        def worker() -> None:
+            try:
+                handle = factory()
+            except Exception as exc:  # noqa: BLE001
+                with gate:
+                    box["err"] = exc
+                return
+            with gate:
+                if box.get("abandoned"):
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
+                    return
+                box["ser"] = handle
+
+        opener = threading.Thread(target=worker, name="SerialLink-open-%s" % self.port,
+                                  daemon=True)
+        opener.start()
+        opener.join(timeout)
+        if opener.is_alive():
+            with gate:
+                box["abandoned"] = True
             self.errors += 1
-            self.last_error = _friendly_open_error(self.port, exc)
+            self.last_error = ("打开 %s 超时（%.1f s）：端口可能被占用或是蓝牙/虚拟串口"
+                               % (self.port, timeout))
             self._log("error", self.last_error)
             return False
+        with gate:
+            if "ser" not in box:
+                exc = box.get("err")
+                self.errors += 1
+                self.last_error = _friendly_open_error(self.port, exc)  # type: ignore[arg-type]
+                self._log("error", self.last_error)
+                return False
+            ser = box["ser"]
 
         with self._lock:
             self._ser = ser
