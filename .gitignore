@@ -4,7 +4,12 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+*.spec.bak
 *.bin
 *.elf
 *.map
 *.log
+
+# 截图与临时输出
+docs/screenshots/*.tmp
+.venv/

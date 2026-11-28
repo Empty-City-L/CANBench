@@ -1,0 +1,567 @@
+"""CAN 通道传输层：串口 <-> CAN 协议编解码、收发线程、统计与记录。
+
+支持的串口 CAN 适配协议
+    slcan       标准文本协议（t/T/r/R 收发 + S/V/O/C 命令），兼容 CANable/USB-CAN-A
+    ecan_protol 亿佰特 ECAN-S01 协议模式：13 字节定长帧（帧信息+ID+8 字节数据）
+    ecan_trans  亿佰特 ECAN-S01 透明模式：仅数据域透传，帧 ID 由模块 AT 配置固定
+    binary      自定义二进制帧 AA/AB + ID + DLC + DATA + XOR
+    raw         原始字节，不做帧解析（抓未知适配器用）
+
+设计：CanLink 内部起一个接收线程 + 一个发送线程，回调均在后台线程触发，
+上层（Qt）自行跨线程投递。所有方法对未连接状态安全。
+"""
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Tuple
+
+try:  # pyserial 允许缺省，便于无硬件环境做 UI 联调
+    import serial
+    from serial.tools import list_ports
+except Exception:  # pragma: no cover
+    serial = None  # type: ignore
+    list_ports = None  # type: ignore
+
+
+# ---------------------------------------------------------------- 数据模型
+@dataclass
+class CanFrame:
+    """一帧 CAN 报文。"""
+    ts: float
+    can_id: int
+    data: bytes = b""
+    extended: bool = False
+    rtr: bool = False
+    dlc: int = 0
+    channel: str = "CAN"
+    tx: bool = False
+    raw_error: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.dlc:
+            self.dlc = len(self.data)
+
+    # ---- 展示辅助 ----
+    @property
+    def id_str(self) -> str:
+        return f"{self.can_id:08X}" if self.extended else f"{self.can_id:03X}"
+
+    def data_hex(self, sep: str = " ") -> str:
+        return sep.join(f"{b:02X}" for b in self.data)
+
+    def ascii(self) -> str:
+        return "".join(chr(b) if 32 <= b < 127 else "." for b in self.data)
+
+    def kind(self) -> str:
+        if self.rtr:
+            return "EXT-RTR" if self.extended else "RTR"
+        return "EXT" if self.extended else "STD"
+
+    def key(self) -> Tuple[int, bool, bool]:
+        return (self.can_id, self.extended, self.rtr)
+
+    def __str__(self) -> str:
+        return (f"[{self.ts:12.6f}] {'TX' if self.tx else 'RX'} {self.kind():7s} "
+                f"{self.id_str} {self.dlc} {self.data_hex()}")
+
+
+# ---------------------------------------------------------------- 协议编解码
+class CanProtocol:
+    name = "base"
+    supports_open_cmd = False
+
+    def open_cmd(self, bitrate_kbps: int) -> Optional[bytes]:
+        return None
+
+    def close_cmd(self) -> Optional[bytes]:
+        return None
+
+    def encode(self, frame: CanFrame) -> bytes:
+        raise NotImplementedError
+
+    def decode(self, buf: bytearray) -> List[CanFrame]:
+        raise NotImplementedError
+
+    def reset(self) -> None:
+        pass
+
+
+class SlcanProtocol(CanProtocol):
+    """标准 slcan：t/T/r/R 帧，S0-S8 设波特率，O 打开，C 关闭。"""
+    name = "slcan"
+    supports_open_cmd = True
+
+    def open_cmd(self, bitrate_kbps: int) -> bytes:
+        code = {10: "1", 20: "2", 50: "3", 100: "3", 125: "4", 250: "5",
+                500: "6", 800: "7", 1000: "8"}.get(int(bitrate_kbps), "6")
+        return f"S{code}\rO\r".encode()
+
+    def close_cmd(self) -> bytes:
+        return b"C\r"
+
+    def encode(self, frame: CanFrame) -> bytes:
+        dlc = frame.dlc if frame.dlc else len(frame.data)
+        if frame.rtr:
+            head = "R" if frame.extended else "r"
+            body = f"{frame.can_id:08X}" if frame.extended else f"{frame.can_id:03X}"
+            return f"{head}{body}{min(dlc, 8):X}\r".encode()
+        head = "T" if frame.extended else "t"
+        body = f"{frame.can_id:08X}" if frame.extended else f"{frame.can_id:03X}"
+        return f"{head}{body}{min(dlc, 8):X}{frame.data_hex('').upper()}\r".encode()
+
+    def decode(self, buf: bytearray) -> List[CanFrame]:
+        out: List[CanFrame] = []
+        while True:
+            idx = buf.find(b"\r")
+            if idx < 0:
+                if len(buf) > 4096:
+                    del buf[:-256]
+                break
+            line = bytes(buf[:idx]).decode("ascii", "ignore").strip()
+            del buf[:idx + 1]
+            frame = self._parse(line)
+            if frame is not None:
+                out.append(frame)
+        return out
+
+    @staticmethod
+    def _parse(line: str) -> Optional[CanFrame]:
+        if not line:
+            return None
+        c = line[0]
+        if c.lower() not in "tr":
+            return None
+        extended = c.isupper()
+        idlen = 8 if c in "TR" else 3
+        try:
+            can_id = int(line[1:1 + idlen], 16)
+            dlc = int(line[1 + idlen], 16)
+            rest = line[2 + idlen:]
+            data = bytes.fromhex(rest) if rest else b""
+        except (ValueError, IndexError):
+            return None
+        return CanFrame(time.time(), can_id, data[:dlc], extended, c in "rR", dlc)
+
+
+class ECANProtolProtocol(CanProtocol):
+    """ECAN-S01 协议模式：帧信息(1) + ID(4 大端) + 数据(8)，固定 13 字节。"""
+    name = "ecan_protol"
+    supports_open_cmd = False
+    LEN = 13
+
+    def encode(self, frame: CanFrame) -> bytes:
+        info = min(frame.dlc or len(frame.data), 8)
+        if frame.extended:
+            info |= 0x80
+        if frame.rtr:
+            info |= 0x40
+        payload = bytes(frame.data[:8]).ljust(8, b"\x00")
+        return bytes([info]) + frame.can_id.to_bytes(4, "big") + payload
+
+    def decode(self, buf: bytearray) -> List[CanFrame]:
+        out: List[CanFrame] = []
+        while len(buf) >= self.LEN:
+            packet = bytes(buf[:self.LEN])
+            del buf[:self.LEN]
+            info = packet[0]
+            dlc = info & 0x0F
+            if dlc > 8:
+                continue
+            extended = bool(info & 0x80)
+            can_id = int.from_bytes(packet[1:5], "big")
+            can_id &= 0x1FFFFFFF if extended else 0x7FF
+            out.append(CanFrame(time.time(), can_id, packet[5:5 + dlc],
+                                extended, bool(info & 0x40), dlc))
+        return out
+
+
+class ECANTransProtocol(CanProtocol):
+    """ECAN-S01 透明模式：串口只收发数据域；可选带帧信息/ID（AT+MSG=1,1）。"""
+    name = "ecan_trans"
+
+    def __init__(self, with_info: bool = False, data_len: int = 8) -> None:
+        self.with_info = with_info
+        self.data_len = max(1, min(8, data_len))
+
+    def encode(self, frame: CanFrame) -> bytes:
+        return bytes(frame.data[:self.data_len]).ljust(self.data_len, b"\x00")
+
+    def decode(self, buf: bytearray) -> List[CanFrame]:
+        out: List[CanFrame] = []
+        if self.with_info:
+            while buf:
+                info = buf[0]
+                dlc = info & 0x0F
+                extended = bool(info & 0x80)
+                idlen = 4 if extended else 2
+                need = 1 + idlen + dlc
+                if len(buf) < need:
+                    break
+                packet = bytes(buf[:need])
+                del buf[:need]
+                can_id = int.from_bytes(packet[1:1 + idlen], "big")
+                out.append(CanFrame(time.time(), can_id, packet[1 + idlen:],
+                                    extended, bool(info & 0x40), dlc))
+        else:
+            while len(buf) >= self.data_len:
+                data = bytes(buf[:self.data_len])
+                del buf[:self.data_len]
+                out.append(CanFrame(time.time(), 0, data, dlc=len(data)))
+        return out
+
+
+class BinaryProtocol(CanProtocol):
+    """自定义二进制：0xAA(标准) / 0xAB(扩展) + ID + DLC + DATA + XOR。"""
+    name = "binary"
+    H_STD, H_EXT = 0xAA, 0xAB
+
+    def encode(self, frame: CanFrame) -> bytes:
+        if frame.extended:
+            head, idb = self.H_EXT, frame.can_id.to_bytes(4, "big")
+        else:
+            head, idb = self.H_STD, frame.can_id.to_bytes(2, "big")
+        payload = bytes([head]) + idb + bytes([min(frame.dlc, 8)]) + frame.data[:8]
+        crc = 0
+        for b in payload:
+            crc ^= b
+        return payload + bytes([crc])
+
+    def decode(self, buf: bytearray) -> List[CanFrame]:
+        out: List[CanFrame] = []
+        while buf:
+            if buf[0] not in (self.H_STD, self.H_EXT):
+                del buf[0]
+                continue
+            extended = buf[0] == self.H_EXT
+            idlen = 4 if extended else 2
+            if len(buf) < idlen + 3:
+                break
+            dlc = buf[1 + idlen]
+            if dlc > 8:
+                del buf[0]
+                continue
+            total = 1 + idlen + 1 + dlc + 1
+            if len(buf) < total:
+                break
+            packet = bytes(buf[:total])
+            crc = 0
+            for b in packet[:-1]:
+                crc ^= b
+            if crc != packet[-1]:
+                del buf[0]
+                continue
+            can_id = int.from_bytes(packet[1:1 + idlen], "big")
+            out.append(CanFrame(time.time(), can_id, packet[2 + idlen:2 + idlen + dlc],
+                                extended, False, dlc))
+            del buf[:total]
+        return out
+
+
+class RawProtocol(CanProtocol):
+    """原始透传：按空闲时间切块，主要给未知适配器抓字节。"""
+    name = "raw"
+
+    def encode(self, frame: CanFrame) -> bytes:
+        return bytes(frame.data)
+
+    def decode(self, buf: bytearray) -> List[CanFrame]:
+        if not buf:
+            return []
+        data = bytes(buf)
+        buf.clear()
+        return [CanFrame(time.time(), 0, data, dlc=len(data))]
+
+
+PROTOCOLS: Dict[str, type[CanProtocol]] = {
+    "slcan": SlcanProtocol,
+    "ecan_protol": ECANProtolProtocol,
+    "ecan_trans": ECANTransProtocol,
+    "binary": BinaryProtocol,
+    "raw": RawProtocol,
+}
+
+PROTOCOL_LABELS = {
+    "slcan": "slcan（USB-CAN-A / CANable）",
+    "ecan_protol": "ECAN-S01 协议模式（13 字节帧）",
+    "ecan_trans": "ECAN-S01 透明模式（仅数据域）",
+    "binary": "自定义二进制 AA/AB 帧",
+    "raw": "原始字节透传",
+}
+
+
+# ---------------------------------------------------------------- 统计
+@dataclass
+class CanStats:
+    rx_frames: int = 0
+    tx_frames: int = 0
+    rx_bytes: int = 0
+    tx_bytes: int = 0
+    errors: int = 0
+    started: float = field(default_factory=time.monotonic)
+    _rx_window: List[float] = field(default_factory=list)
+
+    def mark_rx(self, t: float, nbytes: int) -> None:
+        self.rx_frames += 1
+        self.rx_bytes += nbytes
+        self._rx_window.append(t)
+        if len(self._rx_window) > 4096:
+            del self._rx_window[:2048]
+
+    def rate(self, window: float = 2.0) -> float:
+        now = time.time()
+        self._rx_window = [t for t in self._rx_window if now - t <= window]
+        return len(self._rx_window) / window
+
+
+# ---------------------------------------------------------------- 链路
+class CanLink:
+    """CAN 串口链路。
+
+    on_frame(CanFrame) 在接收线程触发；on_log(level, text) 在任何线程触发；
+    on_closed(reason) 在链路关闭时触发一次。
+    """
+
+    def __init__(self, port: str, baudrate: int = 115200, protocol: str = "slcan",
+                 bitrate_kbps: int = 500,
+                 on_frame: Optional[Callable[[CanFrame], None]] = None,
+                 on_log: Optional[Callable[[str, str], None]] = None,
+                 on_closed: Optional[Callable[[str], None]] = None) -> None:
+        self.port = port
+        self.baudrate = baudrate
+        self.protocol_name = protocol
+        self.protocol: CanProtocol = PROTOCOLS.get(protocol, SlcanProtocol)()
+        if protocol == "ecan_trans":
+            self.protocol = ECANTransProtocol()
+        self.bitrate_kbps = bitrate_kbps
+        self.on_frame = on_frame
+        self.on_log = on_log or (lambda lvl, msg: None)
+        self.on_closed = on_closed
+        self.stats = CanStats()
+        self.serial_port = None  # type: ignore
+        self._running = False
+        self._rx_thread: Optional[threading.Thread] = None
+        self._txq: "queue.Queue[bytes]" = queue.Queue(maxsize=20000)
+        self._tx_thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._periodic: Dict[str, dict] = {}
+        self._periodic_stop = threading.Event()
+        self._periodic_thread: Optional[threading.Thread] = None
+        self.last_error = ""
+
+    # ---- 生命周期 ----
+    @property
+    def is_open(self) -> bool:
+        return bool(self.serial_port and getattr(self.serial_port, "is_open", False))
+
+    def open(self) -> bool:
+        if serial is None:
+            self.last_error = "未安装 pyserial"
+            self.on_log("error", self.last_error)
+            return False
+        try:
+            if self.port.startswith("loop://"):
+                self.serial_port = serial.serial_for_url(self.port, timeout=0.05)
+            else:
+                self.serial_port = serial.Serial(
+                    port=self.port, baudrate=self.baudrate, bytesize=8,
+                    parity="N", stopbits=1, timeout=0.02,
+                    rtscts=False, dsrdtr=False,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = self._friendly_error(exc)
+            self.on_log("error", f"打开 {self.port} 失败：{self.last_error}")
+            self.serial_port = None
+            return False
+
+        self._running = True
+        self._rx_thread = threading.Thread(target=self._rx_loop, name="can-rx", daemon=True)
+        self._rx_thread.start()
+        self._tx_thread = threading.Thread(target=self._tx_loop, name="can-tx", daemon=True)
+        self._tx_thread.start()
+        self._periodic_stop.clear()
+        self._periodic_thread = threading.Thread(target=self._periodic_loop,
+                                                 name="can-periodic", daemon=True)
+        self._periodic_thread.start()
+
+        cmd = self.protocol.open_cmd(self.bitrate_kbps)
+        if cmd:
+            try:
+                self.serial_port.write(cmd)
+            except Exception:  # noqa: BLE001
+                pass
+        self.on_log("info", f"{self.port} @ {self.baudrate} 已打开，协议 {self.protocol_name}"
+                            f"，CAN {self.bitrate_kbps} kbps")
+        return True
+
+    def close(self, reason: str = "用户关闭") -> None:
+        if not self._running and self.serial_port is None:
+            return
+        self._running = False
+        self._periodic_stop.set()
+        try:
+            if self.serial_port and getattr(self.serial_port, "is_open", False):
+                cmd = self.protocol.close_cmd()
+                if cmd:
+                    try:
+                        self.serial_port.write(cmd)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.serial_port.close()
+        except Exception:  # noqa: BLE001
+            pass
+        for th in (self._rx_thread, self._tx_thread):
+            if th and th.is_alive() and th is not threading.current_thread():
+                th.join(timeout=1.0)
+        self.serial_port = None
+        self.stats._rx_window.clear()
+        self.on_log("info", f"{self.port} 已关闭（{reason}）")
+        if self.on_closed:
+            self.on_closed(reason)
+
+    # ---- 发送 ----
+    def send(self, frame: CanFrame) -> bool:
+        if not self.is_open:
+            self.on_log("warn", "发送失败：链路未打开")
+            return False
+        try:
+            raw = self.protocol.encode(frame)
+        except Exception as exc:  # noqa: BLE001
+            self.on_log("error", f"编码失败：{exc}")
+            return False
+        try:
+            self._txq.put_nowait(raw)
+            return True
+        except queue.Full:
+            self.on_log("warn", "发送队列已满，丢弃一帧")
+            return False
+
+    def send_raw(self, data: bytes) -> bool:
+        if not self.is_open:
+            return False
+        try:
+            self._txq.put_nowait(data)
+            return True
+        except queue.Full:
+            return False
+
+    # ---- 周期发送 ----
+    def add_periodic(self, name: str, frame: CanFrame, period_ms: int,
+                     count: int = 0) -> None:
+        self._periodic[name] = {"frame": frame, "period": max(1, period_ms) / 1000.0,
+                                "next": time.time(), "count": count, "sent": 0}
+
+    def remove_periodic(self, name: str) -> None:
+        self._periodic.pop(name, None)
+
+    def clear_periodic(self) -> None:
+        self._periodic.clear()
+
+    def _periodic_loop(self) -> None:
+        while not self._periodic_stop.is_set():
+            now = time.time()
+            for name, item in list(self._periodic.items()):
+                if now >= item["next"]:
+                    item["next"] = now + item["period"]
+                    frame = item["frame"]
+                    self.send(CanFrame(frame.ts, frame.can_id, frame.data,
+                                       frame.extended, frame.rtr, frame.dlc,
+                                       frame.channel, tx=True))
+                    item["sent"] += 1
+                    if item["count"] and item["sent"] >= item["count"]:
+                        self._periodic.pop(name, None)
+            time.sleep(0.002)
+
+    # ---- 线程 ----
+    def _rx_loop(self) -> None:
+        buf = bytearray()
+        while self._running and self.serial_port is not None:
+            try:
+                waiting = self.serial_port.in_waiting
+                chunk = self.serial_port.read(max(1, min(waiting, 8192)))
+            except Exception as exc:  # noqa: BLE001
+                if self._running:
+                    self.last_error = self._friendly_error(exc)
+                    self.stats.errors += 1
+                    self.on_log("error", f"接收异常：{self.last_error}")
+                    self.close(f"串口异常：{self.last_error}")
+                return
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            self.stats.rx_bytes += len(chunk)
+            try:
+                for frame in self.protocol.decode(buf):
+                    frame.channel = self.port
+                    self.stats.mark_rx(frame.ts, len(frame.data))
+                    if self.on_frame:
+                        self.on_frame(frame)
+            except Exception as exc:  # noqa: BLE001
+                self.stats.errors += 1
+                self.on_log("error", f"解析异常：{exc}")
+        return
+
+    def _tx_loop(self) -> None:
+        while self._running:
+            try:
+                raw = self._txq.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if not self.is_open:
+                continue
+            try:
+                self.serial_port.write(raw)
+                self.stats.tx_frames += 1
+                self.stats.tx_bytes += len(raw)
+            except Exception as exc:  # noqa: BLE001
+                self.stats.errors += 1
+                self.on_log("error", f"发送异常：{self._friendly_error(exc)}")
+
+    # ---- 工具 ----
+    @staticmethod
+    def _friendly_error(exc: Exception) -> str:
+        text = str(exc)
+        mapping = {
+            "拒绝访问": "串口被其它程序占用（关闭调试器/串口助手后重试）",
+            "Access is denied": "串口被其它程序占用（关闭调试器/串口助手后重试）",
+            "系统找不到指定的文件": "串口不存在，检查 USB 线或端口号",
+            "FileNotFoundError": "串口不存在，检查 USB 线或端口号",
+            "could not open port": "串口无法打开：不存在或被占用",
+        }
+        for key, friendly in mapping.items():
+            if key in text:
+                return friendly
+        return text or exc.__class__.__name__
+
+
+# ---------------------------------------------------------------- 端口枚举
+@dataclass
+class PortEntry:
+    device: str
+    description: str = ""
+    hwid: str = ""
+
+    @property
+    def label(self) -> str:
+        return f"{self.device} · {self.description}" if self.description else self.device
+
+
+def enumerate_ports() -> List[PortEntry]:
+    if list_ports is None:
+        return []
+    out: List[PortEntry] = []
+    for p in list_ports.comports():
+        out.append(PortEntry(p.device, p.description or "", p.hwid or ""))
+    out.sort(key=lambda e: e.device)
+    return out
+
+
+def frame_bits(dlc: int, extended: bool, rtr: bool = False) -> int:
+    """估算单帧总线占用位数（最坏填充系数 1.15，含 3 bit 帧间隔）。"""
+    if rtr:
+        base = 47 - 0 + (20 if extended else 0)
+        return int(base * 1.15) + 3
+    base = 47 + 8 * dlc + (20 if extended else 0)
+    return int(base * 1.15) + 3
