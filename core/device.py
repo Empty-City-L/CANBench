@@ -6,6 +6,9 @@ import serial
 from typing import Callable, Optional
 from .models import CANFrame
 from .protocol import ProtocolBase, PROTOCOLS
+from .ecan_protocol import ECANProtolProtocol, ECANTransProtocol
+PROTOCOLS["ecan_protol"] = ECANProtolProtocol
+PROTOCOLS["ecan_trans"] = ECANTransProtocol
 
 
 class CANDevice:
