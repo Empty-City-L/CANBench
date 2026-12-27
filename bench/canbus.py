@@ -196,15 +196,14 @@ class ECANTransProtocol(CanProtocol):
         self.data_len = max(1, min(8, data_len))
 
     def encode(self, frame: CanFrame) -> bytes:
-        if self.with_info:
-            info = min(frame.dlc or len(frame.data), 8)
-            if frame.extended:
-                info |= 0x80
-            if frame.rtr:
-                info |= 0x40
-            idb = frame.can_id.to_bytes(4 if frame.extended else 2, "big")
-            return bytes([info]) + idb + bytes(frame.data[:8])
-        return bytes(frame.data[:self.data_len])
+        """发送方向：**永远只发数据域**。
+
+        实测 AT+MSG=1,1 只影响 CAN→串口方向；串口→CAN 始终把收到的每个字节
+        当数据域，DLC 由字节数决定，帧 ID 用 AT+CAN 里配的固定值。
+        若在这里加帧头，模块会把帧头也当数据发出去（实测会拆成两帧）。
+        """
+        data = bytes(frame.data[:8])
+        return data if data else bytes(self.data_len)
 
     def decode(self, buf: bytearray) -> List[CanFrame]:
         out: List[CanFrame] = []
@@ -361,14 +360,15 @@ PROTOCOLS: Dict[str, type[CanProtocol]] = {
     "raw": RawProtocol,
 }
 
+#: 下拉框文本以键名开头，方便和旧版 Tk 界面里的 ecan_trans / slcan 一一对应
 PROTOCOL_LABELS = {
-    "slcan": "slcan（USB-CAN-A / CANable）",
-    "ecan_protol": "ECAN-S01 协议模式（13 字节帧）",
-    "ecan_trans": "ECAN-S01 透明模式 · 带帧信息（AT+MSG=1,1）",
-    "ecan_trans_raw": "ECAN-S01 透明模式 · 仅数据域（全 8 字节帧）",
-    "binary": "自定义二进制 AA/AB 帧",
-    "c3can": "C3CAN 分析台文本协议（@CAN / !TX）",
-    "raw": "原始字节透传",
+    "slcan": "slcan · USB-CAN-A / CANable 文本协议",
+    "ecan_protol": "ecan_protol · ECAN-S01 协议模式（13 字节帧，可发任意 ID）",
+    "ecan_trans": "ecan_trans · ECAN-S01 透明模式：带帧信息 + ID（接收最完整）",
+    "ecan_trans_raw": "ecan_trans_raw · ECAN-S01 透明模式：仅数据域（旧版行为，全 8 字节帧）",
+    "binary": "binary · 自定义 AA/AB 二进制帧",
+    "c3can": "c3can · C3CAN 分析台文本协议（@CAN / !TX）",
+    "raw": "raw · 原始字节透传",
 }
 
 
@@ -490,12 +490,12 @@ class CanLink:
     def open(self) -> bool:
         if serial is None:
             self.last_error = "未安装 pyserial"
-            self.on_log("error", self.last_error)
+            self._safe_log("error", self.last_error)
             return False
         handle, err = self._open_guarded()
         if handle is None:
             self.last_error = err
-            self.on_log("error", f"打开 {self.port} 失败：{self.last_error}")
+            self._safe_log("error", f"打开 {self.port} 失败：{self.last_error}")
             self.serial_port = None
             return False
         self.serial_port = handle
@@ -508,8 +508,8 @@ class CanLink:
                 self.serial_port.write(cmd)
             except Exception:  # noqa: BLE001
                 pass
-        if self.protocol_name == "ecan_trans" and self.auto_configure:
-            self._configure_ecan()
+        if self.protocol_name in ("ecan_trans", "ecan_trans_raw") and self.auto_configure:
+            self._configure_ecan(with_info=(self.protocol_name == "ecan_trans"))
 
         self._running = True
         self._rx_thread = threading.Thread(target=self._rx_loop, name="can-rx", daemon=True)
@@ -521,17 +521,19 @@ class CanLink:
                                                  name="can-periodic", daemon=True)
         self._periodic_thread.start()
 
-        self.on_log("info", f"{self.port} @ {self.baudrate} 已打开，协议 {self.protocol_name}"
+        self._safe_log("info", f"{self.port} @ {self.baudrate} 已打开，协议 {self.protocol_name}"
                             f"，CAN {self.bitrate_kbps} kbps")
         return True
 
     # ---- ECAN-S01 自动配置 ----
-    def _configure_ecan(self) -> None:
-        """让 ECAN-S01 输出「帧信息 + 帧 ID + 数据」，否则短帧会导致整条流错位。
+    def _configure_ecan(self, with_info: bool = True) -> None:
+        """让 ECAN-S01 的输出格式和所选协议一致。
 
-        流程：+++ 进 AT → AT+MSG=1,1 → AT+EXAT 退出。
-        必须在接收线程启动前同步执行（RX 线程会抢占串口读）。失败只记日志，
-        不影响后续接收。
+        with_info=True  → AT+MSG=1,1，输出 [帧信息][帧 ID][数据]，短帧也不会错位；
+        with_info=False → AT+MSG=0,0，只输出数据域（旧版行为，要求全是 8 字节帧）。
+
+        流程：+++ 进 AT → AT+MSG=x,x → AT+EXAT 退出。必须在接收线程启动前
+        同步执行（RX 线程会抢占串口读）。失败只记日志，不影响后续接收。
         """
         try:
             ser = self.serial_port
@@ -556,20 +558,22 @@ class CanLink:
             time.sleep(0.25)
             hello = drain(0.2)
             if b"AT MODE" not in hello:
-                self.on_log("debug", "ECAN-S01 未进入 AT 模式，保持当前输出格式")
+                self._safe_log("debug", "ECAN-S01 未进入 AT 模式，保持当前输出格式")
                 return
-            ser.write(b"AT+MSG=1,1\r\n")
+            want = b"1,1" if with_info else b"0,0"
+            ser.write(b"AT+MSG=" + want + b"\r\n")
             time.sleep(0.2)
             resp = drain(0.2)
             ser.write(b"AT+EXAT\r\n")
             time.sleep(0.2)
             drain(0.15)
             if b"+OK" in resp:
-                self.on_log("info", "ECAN-S01 已设为带帧信息输出（AT+MSG=1,1）")
+                what = "帧信息 + 帧 ID" if with_info else "仅数据域"
+                self._safe_log("info", f"ECAN-S01 输出格式已设为：{what}（AT+MSG={want.decode()}）")
             else:
-                self.on_log("warn", f"设置 MSG 失败：{resp[:40]!r}")
+                self._safe_log("warn", f"设置 MSG 失败：{resp[:40]!r}")
         except Exception as exc:  # noqa: BLE001
-            self.on_log("debug", f"ECAN-S01 自动配置跳过：{exc}")
+            self._safe_log("debug", f"ECAN-S01 自动配置跳过：{exc}")
 
     def close(self, reason: str = "用户关闭") -> None:
         if not self._running and self.serial_port is None:
@@ -592,25 +596,25 @@ class CanLink:
                 th.join(timeout=1.0)
         self.serial_port = None
         self.stats._rx_window.clear()
-        self.on_log("info", f"{self.port} 已关闭（{reason}）")
+        self._safe_log("info", f"{self.port} 已关闭（{reason}）")
         if self.on_closed:
             self.on_closed(reason)
 
     # ---- 发送 ----
     def send(self, frame: CanFrame) -> bool:
         if not self.is_open:
-            self.on_log("warn", "发送失败：链路未打开")
+            self._safe_log("warn", "发送失败：链路未打开")
             return False
         try:
             raw = self.protocol.encode(frame)
         except Exception as exc:  # noqa: BLE001
-            self.on_log("error", f"编码失败：{exc}")
+            self._safe_log("error", f"编码失败：{exc}")
             return False
         try:
             self._txq.put_nowait(raw)
             return True
         except queue.Full:
-            self.on_log("warn", "发送队列已满，丢弃一帧")
+            self._safe_log("warn", "发送队列已满，丢弃一帧")
             return False
 
     def send_raw(self, data: bytes) -> bool:
@@ -660,7 +664,7 @@ class CanLink:
                 if self._running:
                     self.last_error = self._friendly_error(exc)
                     self.stats.errors += 1
-                    self.on_log("error", f"接收异常：{self.last_error}")
+                    self._safe_log("error", f"接收异常：{self.last_error}")
                     self.close(f"串口异常：{self.last_error}")
                 return
             if not chunk:
@@ -668,14 +672,16 @@ class CanLink:
             buf.extend(chunk)
             self.stats.rx_bytes += len(chunk)
             try:
-                for frame in self.protocol.decode(buf):
-                    frame.channel = self.port
-                    self.stats.mark_rx(frame.ts, len(frame.data))
-                    if self.on_frame:
-                        self.on_frame(frame)
+                frames = self.protocol.decode(buf)
             except Exception as exc:  # noqa: BLE001
                 self.stats.errors += 1
-                self.on_log("error", f"解析异常：{exc}")
+                self._safe_log("error", f"解析异常：{exc}")
+                continue
+            for frame in frames:
+                frame.channel = self.port
+                self.stats.mark_rx(frame.ts, len(frame.data))
+                if not self._safe_emit(self.on_frame, frame):
+                    return   # 上层已销毁（程序退出），线程自行收工
         return
 
     def _tx_loop(self) -> None:
@@ -692,7 +698,29 @@ class CanLink:
                 self.stats.tx_bytes += len(raw)
             except Exception as exc:  # noqa: BLE001
                 self.stats.errors += 1
-                self.on_log("error", f"发送异常：{self._friendly_error(exc)}")
+                self._safe_log("error", f"发送异常：{self._friendly_error(exc)}")
+
+    # ---- 回调保护 ----
+    def _safe_emit(self, fn, *args) -> bool:
+        """调用上层回调；回调宿主已销毁时返回 False，让线程安静退出。
+
+        Qt 里回调通常是 signal.emit，窗口关闭后 QObject 被析构，
+        再 emit 会抛 RuntimeError("Signal source has been deleted")。
+        这不是错误状态，而是「该收工了」。
+        """
+        if fn is None:
+            return True
+        try:
+            fn(*args)
+            return True
+        except RuntimeError:
+            self._running = False
+            return False
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _safe_log(self, level: str, text: str) -> None:
+        self._safe_emit(self.on_log, level, text)
 
     # ---- 工具 ----
     @staticmethod

@@ -31,7 +31,10 @@ BAUDRATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000,
 _PROTO_HINT = {
     "slcan": "slcan 需要设备本身支持 slcan 固件；ECAN-S01 之类透明模块用这个协议收不到帧。",
     "ecan_protol": "需要先给模块发 AT+MODE=PROTOL 并重启，否则帧会错位。",
-    "ecan_trans": "带帧信息模式（AT+MSG=1,1），ID/DLC 都能解析；打开时会自动检测并设置。",
+    "ecan_trans": "打开时自动设 AT+MSG=1,1：收到 [帧信息][帧 ID][数据]，短帧也不会错位。"
+                  "这就是旧界面 ecan_trans 的推荐用法。",
+    "ecan_trans_raw": "打开时自动设 AT+MSG=0,0：只收数据域、无 ID，"
+                      "且总线必须全是 8 字节帧（旧界面 ecan_trans 的原始行为）。",
     "c3can": "C3CAN 分析台是 @CAN 文本协议，串口波特率通常 921600。",
     "binary": "自定义 AA/AB 帧，仅适用于按此格式发帧的固件。",
     "raw": "原始透传不做帧解析，适合抓未知适配器的字节流。",
@@ -154,7 +157,7 @@ class CanPage(QWidget):
         for key, label in PROTOCOL_LABELS.items():
             self.proto_cb.addItem(label, key)
         self.proto_cb.setCurrentIndex(max(0, self.proto_cb.findData(self.cfg.can_protocol)))
-        self.proto_cb.setMinimumWidth(220)
+        self.proto_cb.setMinimumWidth(300)
         self.bitrate_cb = QComboBox()
         self.bitrate_cb.addItems([str(b) for b in BITRATES])
         self.bitrate_cb.setCurrentText(str(self.cfg.can_bitrate))
@@ -442,6 +445,7 @@ class CanPage(QWidget):
         vsplit.setSizes([560, 210])
 
         # ---- 信号
+        self.proto_cb.currentIndexChanged.connect(self._on_proto_changed)
         self.btn_refresh.clicked.connect(self.refresh_ports)
         self.btn_scan.clicked.connect(self._scan)
         self.btn_open.clicked.connect(self.action_toggle_link)
@@ -548,6 +552,15 @@ class CanPage(QWidget):
 
     def _on_log(self, level: str, text: str) -> None:
         self.log.log(level, text)
+
+    def _on_proto_changed(self) -> None:
+        proto = self.proto_cb.currentData()
+        hint = _PROTO_HINT.get(proto, "")
+        if hint:
+            self.hint.setText(hint)
+            self.log.log("info", f"协议 → {proto}：{hint}")
+        if proto == "c3can":
+            self.baud_cb.setCurrentText("921600")
 
     def _scan(self) -> None:
         if self._scan_worker is not None and self._scan_worker.running:
